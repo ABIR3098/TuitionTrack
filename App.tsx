@@ -1,12 +1,13 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { supabase } from './supabase';
 
 type FeeType = 'monthly' | 'perClass';
-type ClassRecord = { date: string; cancelled: boolean; rate: number; topic?: string };
-type Payment = { date: string; amount: number };
+type ClassRecord = { id: string; date: string; cancelled: boolean; rate: number; topic?: string };
+type Payment = { id: string; date: string; amount: number };
 type Student = {
-  id: string; // যোগ করার সময় (timestamp)
+  id: string;
+  created: string; // যোগ করার সময়
   name: string;
   feeType: FeeType;
   fee: number;
@@ -22,8 +23,8 @@ const sameMonth = (iso: string, m: Date) => {
 };
 
 // যোগ করার মাস থেকে এই মাস পর্যন্ত কয় মাস
-const monthsSince = (id: string) => {
-  const a = new Date(Number(id));
+const monthsSince = (created: string) => {
+  const a = new Date(created);
   const b = new Date();
   return (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth() + 1;
 };
@@ -31,7 +32,7 @@ const monthsSince = (id: string) => {
 const balance = (s: Student) => {
   const billed =
     s.feeType === 'monthly'
-      ? s.fee * monthsSince(s.id)
+      ? s.fee * monthsSince(s.created)
       : s.classes.filter((c) => !c.cancelled).reduce((sum, c) => sum + c.rate, 0);
   return billed - s.payments.reduce((sum, p) => sum + p.amount, 0);
 };
@@ -40,17 +41,6 @@ const balanceText = (s: Student) => {
   const b = balance(s);
   return b >= 0 ? `Due: ${b} BDT` : `Advance: ${-b} BDT`;
 };
-
-// আগের version-এর data থাকলে নতুন format-এ আনে
-const upgrade = (s: any): Student => ({
-  ...s,
-  feeType: s.feeType ?? 'monthly',
-  fee: s.fee ?? 0,
-  payments: s.payments ?? [],
-  classes: s.classes.map((c: any) =>
-    typeof c === 'string' ? { date: c, cancelled: false, rate: 0 } : c
-  ),
-});
 
 export default function App() {
   const [students, setStudents] = useState<Student[]>([]);
@@ -64,79 +54,94 @@ export default function App() {
   const [day, setDay] = useState(new Date());
   const [topic, setTopic] = useState('');
 
-  useEffect(() => {
-    AsyncStorage.getItem('students')
-      .then((data) => {
-        if (data) setStudents(JSON.parse(data).map(upgrade));
-        setLoaded(true);
-      })
-      .catch(() => Alert.alert('Could not load data', 'Close the app and open it again.'));
-  }, []);
+  // Supabase থেকে সব data আনে
+  const load = async () => {
+    const { data, error } = await supabase
+      .from('students')
+      .select('id, name, fee_type, fee, created_at, class_records(*), payments(*)')
+      .order('created_at');
+    if (error) {
+      Alert.alert('Could not load data', error.message);
+      return;
+    }
+    setStudents(data.map((s: any) => ({
+      id: s.id,
+      name: s.name,
+      feeType: s.fee_type,
+      fee: s.fee,
+      created: s.created_at,
+      classes: s.class_records,
+      payments: s.payments.sort((a: Payment, b: Payment) => a.date.localeCompare(b.date)),
+    })));
+    setLoaded(true);
+  };
 
-  useEffect(() => {
-    if (loaded) AsyncStorage.setItem('students', JSON.stringify(students)).catch(console.error);
-  }, [students, loaded]);
+  useEffect(() => { load(); }, []);
 
-  const update = (id: string, change: (s: Student) => Student) =>
-    setStudents((list) => list.map((s) => (s.id === id ? change(s) : s)));
+  // online-এ বদল করে, তারপর নতুন data আনে
+  const saving = useRef(false);
+  const run = async (query: PromiseLike<{ error: { message: string } | null }>) => {
+    if (saving.current) return false;
+    saving.current = true;
+    const { error } = await query;
+    if (error) Alert.alert('Could not save', error.message);
+    else await load();
+    saving.current = false;
+    return !error;
+  };
 
-  const addStudent = () => {
+  const addStudent = async () => {
     const value = Number(fee);
     if (!name.trim() || !(value > 0)) {
       Alert.alert('Enter a name and a fee');
       return;
     }
-    setStudents((list) => [
-      ...list,
-      { id: String(Date.now()), name: name.trim(), feeType, fee: value, classes: [], payments: [] },
-    ]);
-    setName('');
-    setFee('');
+    const ok = await run(supabase.from('students')
+      .insert({ name: name.trim(), fee_type: feeType, fee: value }));
+    if (ok) {
+      setName('');
+      setFee('');
+    }
   };
 
   const open = students.find((s) => s.id === openId);
 
   if (open) {
     // calendar-এ বাছাই করা তারিখে class যোগ করে
-    const addClass = (cancelled: boolean) => {
+    // calendar-এ বাছাই করা তারিখে class যোগ করে
+    const addClass = async (cancelled: boolean) => {
       const now = new Date();
       const date = new Date(day.getFullYear(), day.getMonth(), day.getDate(),
-        now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
+        now.getHours(), now.getMinutes(), now.getSeconds());
       if (date > now) {
         Alert.alert('You cannot mark a future date');
         return;
       }
-      update(open.id, (s) => ({
-        ...s,
-        classes: [...s.classes,
-          { date: date.toISOString(), cancelled, rate: s.fee, topic: topic.trim() }],
+      const ok = await run(supabase.from('class_records').insert({
+        student_id: open.id, date: date.toISOString(), cancelled, rate: open.fee,
+        topic: topic.trim(),
       }));
-      setTopic('');
+      if (ok) setTopic('');
     };
 
-    const removeClass = (date: string) =>
+    const removeClass = (id: string, date: string) =>
       Alert.alert('Delete this class?', new Date(date).toDateString(), [
         { text: 'Keep', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
-          onPress: () => update(open.id, (s) => ({
-            ...s, classes: s.classes.filter((c) => c.date !== date),
-          })),
+          onPress: () => run(supabase.from('class_records').delete().eq('id', id)),
         },
       ]);
 
-    const addPayment = () => {
+    const addPayment = async () => {
       const value = Number(amount);
       if (!(value > 0)) {
         Alert.alert('Enter the amount received');
         return;
       }
-      update(open.id, (s) => ({
-        ...s,
-        payments: [...s.payments, { date: new Date().toISOString(), amount: value }],
-      }));
-      setAmount('');
+      const ok = await run(supabase.from('payments').insert({ student_id: open.id, amount: value }));
+      if (ok) setAmount('');
     };
 
     const remove = () =>
@@ -145,7 +150,7 @@ export default function App() {
         {
           text: 'Delete',
           style: 'destructive',
-          onPress: () => setStudents((list) => list.filter((s) => s.id !== open.id)),
+          onPress: () => run(supabase.from('students').delete().eq('id', open.id)),
         },
       ]);
 
@@ -215,7 +220,7 @@ export default function App() {
         </Text>
         {classes.length === 0 && <Text>No classes in this month.</Text>}
         {classes.map((c) => (
-          <Pressable key={c.date} style={styles.card} onLongPress={() => removeClass(c.date)}>
+          <Pressable key={c.id} style={styles.card} onLongPress={() => removeClass(c.id, c.date)}>
             <Text style={styles.name}>
               {new Date(c.date).toDateString()}{c.cancelled ? ' (cancelled)' : ''}
             </Text>
@@ -231,7 +236,10 @@ export default function App() {
         <Text>Paid in {monthName}: {payments.reduce((sum, p) => sum + p.amount, 0)} BDT</Text>
 
         <Button title="Undo last payment" color="gray"
-          onPress={() => update(open.id, (s) => ({ ...s, payments: s.payments.slice(0, -1) }))} />
+          onPress={() => {
+            const last = open.payments[open.payments.length - 1];
+            if (last) run(supabase.from('payments').delete().eq('id', last.id));
+          }} />
         <Button title="Delete student" color="#A04030" onPress={remove} />
       </ScrollView>
     );
